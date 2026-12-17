@@ -1,123 +1,107 @@
+"""Gesture-controlled air synthesizer. Run: python main.py"""
+import argparse
+
 import cv2
-import mediapipe as mp
-import numpy as np
-import sounddevice as sd
 
-fs = 44100  # Sampling rate
+from hand_tracker import HandTracker
+from synth import MAX_ECHO, SAMPLE_RATE, SCALES, WAVEFORMS, Synth, note_name, position_to_freq
 
-# ----------------- Mediapipe setup -----------------
-mp_hands = mp.solutions.hands
-hands_detector = mp_hands.Hands(
-    max_num_hands=2,
-    min_detection_confidence=0.7,
-    min_tracking_confidence=0.7)
-mp_draw = mp.solutions.drawing_utils
-cap = cv2.VideoCapture(0)
+WINDOW = "Gesture-Controlled Air Synthesizer"
+FINGERS = 5
+FONT = cv2.FONT_HERSHEY_SIMPLEX
 
-# ----------------- Finger parameters -----------------
-fingers = {
-    0: {"type": "sine", "active": False, "freq": 440, "decay": 0.4},  # Left thumb
-    1: {"type": "square", "active": False, "freq": 440, "decay": 0.4},
-    2: {"type": "triangle", "active": False, "freq": 440, "decay": 0.4},
-    3: {"type": "saw", "active": False, "freq": 440, "decay": 0.4},
-    4: {"type": "sine_harmonics", "active": False, "freq": 440, "decay": 0.4},  # Left pinky
-    5: {"type": "sine", "active": False, "freq": 440, "decay": 0.4},  # Right thumb
-    6: {"type": "square", "active": False, "freq": 440, "decay": 0.4},
-    7: {"type": "triangle", "active": False, "freq": 440, "decay": 0.4},
-    8: {"type": "saw", "active": False, "freq": 440, "decay": 0.4},
-    9: {"type": "sine_harmonics", "active": False, "freq": 440, "decay": 0.4},  # Right pinky
-}
 
-# ----------------- Delay buffer for reverb -----------------
-delay_buffer = np.zeros(fs//2)
-delay_idx = 0
+def play_hands(synth, hands, scale):
+    """Update all ten voices from the hands in view. Missing hands go silent."""
+    playing = set()
+    heights = []
+    for hand in hands:
+        first_voice = 0 if hand.label == "Left" else FINGERS
+        for finger in range(FINGERS):
+            if hand.raised[finger]:
+                x, y = hand.tips[finger]
+                synth.note_on(first_voice + finger, position_to_freq(x, scale))
+                playing.add(first_voice + finger)
+                heights.append(y)
+    for voice in range(2 * FINGERS):
+        if voice not in playing:
+            synth.note_off(voice)
+    if heights:   # lower hands give more echo; with no hands the tail rings out
+        synth.set_echo(MAX_ECHO * sum(heights) / len(heights))
 
-# ----------------- Audio callback -----------------
-def audio_callback(outdata, frames, time, status):
-    global delay_buffer, delay_idx
-    t = (np.arange(frames) + audio_callback.phase) / fs
-    out = np.zeros(frames)
 
-    for f in fingers.values():
-        if f["active"]:
-            freq = f["freq"]
-            decay = f.get("decay", 0.4)
-            if f["type"] == "sine":
-                wave = np.sin(2*np.pi*freq*t)
-            elif f["type"] == "square":
-                wave = np.sign(np.sin(2*np.pi*freq*t))
-            elif f["type"] == "triangle":
-                wave = 2*np.abs(2*((t*freq)%1)-1)-1
-            elif f["type"] == "saw":
-                wave = 2*((t*freq)%1)-1
-            elif f["type"] == "sine_harmonics":
-                wave = (np.sin(2*np.pi*freq*t) +
-                        0.5*np.sin(2*np.pi*freq*2*t) +
-                        0.25*np.sin(2*np.pi*freq*3*t) +
-                        0.125*np.sin(2*np.pi*freq*4*t))
-            out += wave
+def draw_text(frame, text, position, size=0.6, color=(255, 255, 255)):
+    cv2.putText(frame, text, position, FONT, size, (0, 0, 0), 4, cv2.LINE_AA)
+    cv2.putText(frame, text, position, FONT, size, color, 1, cv2.LINE_AA)
 
-    # Normalize to prevent clipping
-    out /= max(1, np.max(np.abs(out)))
 
-    # Add simple reverb/delay using average decay of active fingers
-    for i in range(frames):
-        delayed_sample = delay_buffer[delay_idx]
-        out[i] += delayed_sample * np.mean([f["decay"] for f in fingers.values()])
-        delay_buffer[delay_idx] = out[i]
-        delay_idx = (delay_idx + 1) % len(delay_buffer)
+def draw_overlay(frame, hands, scale, echo):
+    height, width = frame.shape[:2]
+    for hand in hands:
+        for finger in range(FINGERS):
+            if hand.raised[finger]:
+                x, y = hand.tips[finger]
+                spot = (int(x * width) - 20, max(int(y * height) - 28, 40))
+                draw_text(frame, note_name(position_to_freq(x, scale)), spot, 0.7, (120, 255, 180))
+                draw_text(frame, WAVEFORMS[finger], (spot[0], spot[1] + 16), 0.4)
+    draw_text(frame, f"scale: {scale}   echo: {echo / MAX_ECHO:.0%}   q: quit", (12, height - 14), 0.5)
 
-    outdata[:] = out.reshape(-1,1).astype(np.float32)
-    audio_callback.phase += frames
 
-audio_callback.phase = 0
-stream = sd.OutputStream(callback=audio_callback, samplerate=fs, channels=1)
-stream.start()
+def parse_args():
+    parser = argparse.ArgumentParser(description="Play a synthesizer with your hands.")
+    parser.add_argument("--scale", choices=[*SCALES, "free"], default="pentatonic",
+                        help="notes to snap to, or 'free' for smooth gliding pitch")
+    parser.add_argument("--camera", type=int, default=0, help="try 1 if the wrong camera opens")
+    parser.add_argument("--record", metavar="FILE.mp4", help="save a video with sound")
+    return parser.parse_args()
 
-# ----------------- Finger detection -----------------
-def is_finger_up(landmarks, tip_id):
-    if tip_id == 4:  # Thumb: compare x
-        return landmarks[tip_id].x < landmarks[tip_id-2].x
-    return landmarks[tip_id].y < landmarks[tip_id-2].y
 
-def update_fingers(hand_landmarks, hand_idx):
-    landmarks = hand_landmarks.landmark  # <--- fixed!
-    finger_tips = [4,8,12,16,20]
-    for i, tip in enumerate(finger_tips):
-        finger_id = i + hand_idx*5
-        fingers[finger_id]["active"] = is_finger_up(landmarks, tip)
-        if fingers[finger_id]["active"]:
-            # X-axis → frequency
-            fingers[finger_id]["freq"] = 130 + landmarks[tip].x * 1000
-            # Y-axis → decay / reverb amount
-            y = landmarks[tip].y
-            fingers[finger_id]["decay"] = np.clip(y * 0.8, 0.1, 0.8)
+def main():
+    args = parse_args()
+    import sounddevice as sd   # here so tests can import this file without a sound card
 
-print("Press 'q' to quit.")
+    camera = cv2.VideoCapture(args.camera)
+    if not camera.isOpened():
+        raise SystemExit("Could not open the webcam. Close other apps using it, or try --camera 1.")
 
-try:
-    while cap.isOpened():
-        ret, frame = cap.read()
-        if not ret:
-            break
+    synth = Synth()
+    tracker = HandTracker()
+    recorder = None
+    if args.record:
+        from recorder import Recorder
+        recorder = Recorder(args.record, SAMPLE_RATE)
 
-        frame = cv2.flip(frame, 1)
-        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        results = hands_detector.process(rgb)
+    def audio_callback(outdata, frames, time, status):
+        samples = synth.render(frames)
+        outdata[:, 0] = samples
+        if recorder:
+            recorder.add_audio(samples)
 
-        if results.multi_hand_landmarks:
-            for idx, hand_landmarks in enumerate(results.multi_hand_landmarks):
-                mp_draw.draw_landmarks(frame, hand_landmarks, mp_hands.HAND_CONNECTIONS)
-                update_fingers(hand_landmarks, idx)
+    print("Raise your fingers to play. Click the video window and press q to quit.")
+    try:
+        with sd.OutputStream(callback=audio_callback, samplerate=SAMPLE_RATE, channels=1):
+            while True:
+                ok, frame = camera.read()
+                if not ok:
+                    print("The webcam stopped sending video.")
+                    break
+                frame = cv2.flip(frame, 1)   # mirror, so moving right looks like right
+                hands = tracker.find(frame)
+                play_hands(synth, hands, args.scale)
+                draw_overlay(frame, hands, args.scale, synth.echo)
+                if recorder:
+                    recorder.add_frame(frame)
+                cv2.imshow(WINDOW, frame)
+                if cv2.waitKey(1) & 0xFF == ord("q"):
+                    break
+    finally:
+        camera.release()
+        cv2.destroyAllWindows()
+        tracker.close()
+        if recorder:
+            print("Saving video...")
+            print(f"Saved {args.record}" if recorder.save() else "Nothing was recorded.")
 
-        cv2.imshow("Two-Hand Polyphonic Air Synth", frame)
-        if cv2.waitKey(1) & 0xFF == ord('q'):
-            break
 
-finally:
-    cap.release()
-    cv2.destroyAllWindows()
-    stream.stop()
-    stream.close()
-    print("Exited gracefully.")
-
+if __name__ == "__main__":
+    main()
