@@ -2,7 +2,11 @@
 
 Play a ten-voice synthesizer in the air. A webcam tracks both hands, every raised finger plays its own note, and the sound is generated live in Python.
 
-<!-- DEMO VIDEO: delete this line and drop your .mp4 here -->
+
+
+https://github.com/user-attachments/assets/bafd3814-0d1f-4f3f-864d-d5ad416b0f29
+
+
 
 ![Python 3.11 | 3.12](https://img.shields.io/badge/python-3.11%20%7C%203.12-blue) ![License: MIT](https://img.shields.io/badge/license-MIT-green)
 
